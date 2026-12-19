@@ -1,75 +1,88 @@
 name: Get Citation Data
 
-on: 
-  page_build: 
+on:
+  page_build:
   schedule:
-    - cron:  '0 * * * *' # 每个整点。。。
-  workflow_dispatch: # 允许手动运行
+    - cron: '0 * * * *'  # 每小时整点
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: google-scholar-stats
+  cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      STATS_REF: refs/heads/google-scholar-stats
+      RESULTS: google_scholar_crawler/results
+    defaults:
+      run:
+        shell: bash
+
     steps:
-    - uses: actions/checkout@v3
+      - name: Checkout source
+        uses: actions/checkout@v6
 
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.9'
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
 
-    # ======================================================
-    # 1. 先把旧数据下载下来“占位”
-    # ======================================================
-    - name: Checkout Old History
-      uses: actions/checkout@v3
-      with:
-        ref: google-scholar-stats   # 指定拉取存放数据的分支
-        path: google_scholar_crawler/results  # 拉取到脚本输出目录
-      continue-on-error: true  # 第一次运行时分支不存在，允许报错继续
+      - name: Install dependencies
+        run: python -m pip install requests scholarly
 
-    # ======================================================
-    # 2. 清理下载下来的 git 信息 (关键)
-    #    如果不删，后面你运行 git init 会冲突或报错
-    # ======================================================
-    - name: Clean up git info
-      run: |
-        if [ -d "google_scholar_crawler/results/.git" ]; then
-          rm -rf google_scholar_crawler/results/.git
-        fi
+      - name: Restore previous citation data
+        id: history
+        run: |
+          mkdir -p "$RESULTS"
+          # 只有查询成功且分支不存在时才按首次运行处理。网络或权限错误会终止任务。
+          previous=$(git ls-remote --heads origin "$STATS_REF")
+          if [[ -n "$previous" ]]; then
+            git fetch --no-tags --depth=1 origin "$STATS_REF"
+            previous=$(git rev-parse FETCH_HEAD)
+            git archive "$previous" -- ':(top,glob)*.json' | tar -x -C "$RESULTS"
+          fi
+          echo "sha=$previous" >> "$GITHUB_OUTPUT"
 
-    - name: Install Dependencies
-      run: pip install requests scholarly
+      - name: Run crawler
+        working-directory: google_scholar_crawler
+        env:
+          GOOGLE_SCHOLAR_ID: ${{ secrets.GOOGLE_SCHOLAR_ID }}
+          SCOPUS_AUTHOR_ID: ${{ secrets.SCOPUS_AUTHOR_ID }}
+          SCOPUS_API_KEY: ${{ secrets.SCOPUS_API_KEY }}
+        run: python main.py
 
-    # ======================================================
-    # 3. 运行脚本
-    #    现在文件夹里已经有旧文件了：
-    #    - 成功生成的会覆盖旧文件
-    #    - 失败没生成的，旧文件还在
-    # ======================================================
-    - name: Run Script
-      env: 
-        GOOGLE_SCHOLAR_ID: ${{ secrets.GOOGLE_SCHOLAR_ID }}
-        SCOPUS_AUTHOR_ID: ${{ secrets.SCOPUS_AUTHOR_ID }}
-        SCOPUS_API_KEY: ${{ secrets.SCOPUS_API_KEY }}
-      run: |
-        cd ./google_scholar_crawler
-        python3 main.py
+      - name: Publish citation data
+        env:
+          PREVIOUS: ${{ steps.history.outputs.sha }}
+        run: |
+          shopt -s nullglob
+          files=("$RESULTS"/*.json)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::没有可发布的 JSON 文件，已停止推送。"
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            [[ -f "$file" && ! -L "$file" ]] || exit 1
+            python -m json.tool "$file" > /dev/null
+          done
 
-    - name: Push Results to Orphan Branch
-      run: |
-        cd ./google_scholar_crawler/results
-        
-        # 初始化一个新的 git 仓库用于推送
-        git init
-        git config --local user.name "${GITHUB_ACTOR}"
-        git config --local user.email "${GITHUB_ACTOR}@users.noreply.github.com"
-        
-        export remote_repo="https://${GITHUB_ACTOR}:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
-        
-        # 此时 add 会同时包含：保留下来的旧Google数据 + 新生成的Scopus数据
-        git add *.json
-        
-        git commit -m "Updated Citation Data" || echo "No changes to commit"
-        
-        # 强制推送，完美合并
-        git push "${remote_repo}" HEAD:google-scholar-stats --force
+          # 只提交结果目录中的 JSON，保持数据分支仅含一次独立提交。
+          export GIT_INDEX_FILE="$RUNNER_TEMP/citations.index"
+          git read-tree --empty
+          git add -f -- "${files[@]}"
+          tree=$(git write-tree --prefix="$RESULTS/")
+          if [[ -n "$PREVIOUS" && "$tree" == "$(git rev-parse "$PREVIOUS^{tree}")" ]]; then
+            echo "引用数据没有变化，跳过推送。"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          commit=$(git commit-tree "$tree" -m "Updated Citation Data")
+          # 仅在远端仍为本次读取的版本时更新。首次运行只允许创建新分支。
+          git push --force-with-lease="$STATS_REF:$PREVIOUS" origin "$commit:$STATS_REF"
